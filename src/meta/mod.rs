@@ -1,15 +1,21 @@
-//! Format v1 transactional metadata over redb: superblock binding, persistent inode attributes,
+//! Metadata v1/v2 over redb: superblock binding, persistent inode attributes,
 //! multi-level directory entries keyed by raw Linux filename bytes, 4 KiB-aligned variable-length
 //! extents with monotonic write generations, conditional flush commit, read-only probing, and
 //! dual-buffer crash backend.
 
 mod backend;
+#[cfg(test)]
+pub(crate) static PROFILE_SYNCS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub mod crash;
 mod gc;
+mod integrity;
+use integrity::{SUMS, expected};
 #[cfg(test)]
 mod gc_tests;
 mod namespace;
 mod reservation;
+pub(crate) use gc::GcSource;
 pub use gc::{GcExtent, GcState};
 pub use reservation::SpaceUsage;
 #[cfg(test)]
@@ -30,7 +36,7 @@ use uuid::Uuid;
 
 use crate::config::{is_dir_empty, sync_dir};
 use crate::error::{StorageError, classify_io_error, err_with_kind};
-use crate::zbd::{ALIGN, FORMAT_VERSION_V1, OnDiskIdentity, ZoneGeometry};
+use crate::zbd::{ALIGN, FORMAT_VERSION_V1, OnDiskIdentity, READ_WINDOW_BYTES, ZoneGeometry};
 
 use crash::ReadOnlyOverlayBackend;
 pub use crash::{CrashMetaController, CrashStorageBackend, MetaSyncHit, MetaSyncStage};
@@ -67,6 +73,8 @@ const STAGING_CHUNK: usize = 1024 * 1024;
 const STAGING_PREFIX: usize = STAGING_CHUNK - ALIGN as usize;
 const STREAM_CHUNK: usize = 64 * 1024;
 const OFFLINE_READ_BYTES: usize = 1024 * 1024;
+// Bound the scan even when a fragmented file has many tiny adjacent slices.
+const MAX_READ_EXTENTS: usize = 32;
 const INODE_RECORD_LEN: usize = 87;
 const COUNTERS_RECORD_LEN: usize = 24;
 
@@ -556,7 +564,7 @@ fn format_name_display(bytes: &[u8]) -> String {
     }
 }
 
-fn validate_and_load_v1_header(db: &Database) -> Result<BindingInfo> {
+fn validate_header(db: &Database) -> Result<(BindingInfo, bool)> {
     let tx = db.begin_read().map_err(|err| {
         err_with_kind(
             StorageError::CorruptMetadata,
@@ -598,11 +606,25 @@ fn validate_and_load_v1_header(db: &Database) -> Result<BindingInfo> {
         ));
     }
     let version = u32::from_le_bytes(version_bytes.value().try_into()?);
-    if version != FORMAT_VERSION_V1 {
-        return Err(err_with_kind(
-            StorageError::UnsupportedVersion,
-            format!("不支持的元数据格式版本 v{version}（当前仅支持 v{FORMAT_VERSION_V1}）"),
-        ));
+    let checksummed = match version {
+        FORMAT_VERSION_V1 => false,
+        integrity::VERSION => true,
+        _ => {
+            return Err(err_with_kind(
+                StorageError::UnsupportedVersion,
+                format!("不支持的元数据格式版本 v{version}"),
+            ));
+        }
+    };
+    match tx.open_table(SUMS) {
+        Ok(_) if checksummed => (),
+        Err(TableError::TableDoesNotExist(_)) if !checksummed => (),
+        _ => {
+            return Err(err_with_kind(
+                StorageError::CorruptMetadata,
+                "校验表与元数据版本不一致",
+            ));
+        }
     }
 
     let binding_bytes = sb.get(SUPERBLOCK_KEY_BINDING)?.ok_or_else(|| {
@@ -673,7 +695,7 @@ fn validate_and_load_v1_header(db: &Database) -> Result<BindingInfo> {
     })?;
 
     gc::checked_state(&sb, binding.geometry, &reverse, &valid)?;
-    Ok(binding)
+    Ok((binding, checksummed))
 }
 
 /// Fast read-only probe checking whether `dir` contains a legacy unversioned `metadata.redb`.
@@ -686,7 +708,7 @@ pub fn is_legacy_metadata_dir(dir: &Path) -> bool {
         return false;
     };
     matches!(
-        validate_and_load_v1_header(&db)
+        validate_header(&db)
             .err()
             .and_then(|e| crate::error::storage_error(&e)),
         Some(StorageError::LegacyUnversioned)
@@ -742,6 +764,7 @@ fn probe_directory(dir: &Path) -> Result<Store> {
 }
 
 pub struct Store {
+    checksummed: bool,
     db: Database,
     binding: BindingInfo,
     usage: std::sync::Mutex<Option<SpaceUsage>>,
@@ -764,6 +787,17 @@ impl Store {
         root_gid: u32,
         now: Timestamp,
     ) -> Result<Self> {
+        Self::create(db_path, identity, root_uid, root_gid, now, false)
+    }
+
+    pub(crate) fn create(
+        db_path: &Path,
+        identity: &OnDiskIdentity,
+        root_uid: u32,
+        root_gid: u32,
+        now: Timestamp,
+        checksummed: bool,
+    ) -> Result<Self> {
         let binding = BindingInfo::from_identity(identity);
         let file = File::create_new(db_path)
             .with_context(|| format!("独占新建元数据文件 {}", db_path.display()))?;
@@ -774,10 +808,11 @@ impl Store {
             .unwrap_or_else(|| Path::new("."));
         // Directory barrier MUST complete before the valid superblock transaction is committed.
         sync_dir(parent)?;
-        Self::initialize_schema(&db, &binding, root_uid, root_gid, now)?;
+        Self::initialize_schema(&db, &binding, root_uid, root_gid, now, checksummed)?;
         Ok(Self {
             db,
             binding,
+            checksummed,
             usage: Default::default(),
             backend: Some(guard),
         })
@@ -789,6 +824,7 @@ impl Store {
         root_uid: u32,
         root_gid: u32,
         now: Timestamp,
+        checksummed: bool,
     ) -> Result<()> {
         let mut tx = db.begin_write().map_err(map_tx_err)?;
         tx.set_durability(Durability::Immediate);
@@ -796,7 +832,13 @@ impl Store {
             let mut sb = tx.open_table(SUPERBLOCK)?;
             sb.insert(
                 SUPERBLOCK_KEY_VERSION,
-                FORMAT_VERSION_V1.to_le_bytes().as_slice(),
+                (if checksummed {
+                    integrity::VERSION
+                } else {
+                    FORMAT_VERSION_V1
+                })
+                .to_le_bytes()
+                .as_slice(),
             )?;
             let binding_bytes = binding.encode();
             sb.insert(SUPERBLOCK_KEY_BINDING, binding_bytes.as_slice())?;
@@ -832,12 +874,15 @@ impl Store {
             tx.open_table(STAGED)?;
             tx.open_table(REVERSE)?;
             tx.open_table(VALID)?;
+            if checksummed {
+                tx.open_table(SUMS)?;
+            }
         }
         tx.commit().map_err(map_commit_err)?;
         Ok(())
     }
 
-    /// Opens an existing Format v1 database read-write directly from a pinned `File` descriptor
+    /// Opens an existing v1 or v2 metadata database read-write directly from a pinned `File` descriptor
     /// (zero path re-lookup after pre-flight validation).
     pub fn open_existing_file_v1(file: File, label: &str) -> Result<Self> {
         Self::open_preflighted_file(file, label)?.check_gc_indexes()
@@ -853,28 +898,29 @@ impl Store {
             ));
         }
         let (db, guard) = backend::open_file(file, label)?;
-        let binding = validate_and_load_v1_header(&db)?;
+        let (binding, checksummed) = validate_header(&db)?;
         Ok(Self {
             db,
             binding,
+            checksummed,
             usage: Default::default(),
             backend: Some(guard),
         })
     }
 
-    /// Opens an existing Format v1 database read-write by path (convenience wrapper).
+    /// Opens an existing v1 or v2 metadata database read-write by path (convenience wrapper).
     pub fn open_existing_v1(db_path: &Path) -> Result<Self> {
         let file = File::options().read(true).write(true).open(db_path)?;
         Self::open_existing_file_v1(file, &db_path.display().to_string())
     }
 
-    /// Opens an existing Format v1 database strictly read-only from a pinned `File` descriptor.
+    /// Opens an existing v1 or v2 metadata database strictly read-only from a pinned `File` descriptor.
     pub fn open_readonly_file_v1(file: File, label: &str) -> Result<Self> {
         Self::open_overlay(ReadOnlyOverlayBackend::from_file(file, label)?, label)?
             .check_gc_indexes()
     }
 
-    /// Opens an existing Format v1 database strictly read-only via `ReadOnlyOverlayBackend`.
+    /// Opens an existing v1 or v2 metadata database strictly read-only via `ReadOnlyOverlayBackend`.
     pub fn open_readonly_v1(db_path: &Path) -> Result<Self> {
         Self::open_overlay(
             ReadOnlyOverlayBackend::open(db_path)?,
@@ -887,16 +933,17 @@ impl Store {
         let db = Builder::new()
             .create_with_backend(backend)
             .map_err(|err| map_db_open_err(err, label))?;
-        let binding = validate_and_load_v1_header(&db)?;
+        let (binding, checksummed) = validate_header(&db)?;
         Ok(Self {
             db,
             binding,
+            checksummed,
             usage: Default::default(),
             backend: None,
         })
     }
 
-    /// Opens an existing Format v1 database backed by a custom `StorageBackend`
+    /// Opens an existing v1 or v2 metadata database backed by a custom `StorageBackend`
     /// (such as `CrashStorageBackend` for dual-medium power-loss testing).
     pub fn open_with_backend_v1<B: StorageBackend + 'static>(backend: B) -> Result<Self> {
         Self::open_with_close(backend, |_| Ok(()))?.check_gc_indexes()
@@ -913,10 +960,11 @@ impl Store {
         close: fn(B) -> Result<()>,
     ) -> Result<Self> {
         let (db, guard) = backend::open(backend, DATABASE_FILE, close)?;
-        let binding = validate_and_load_v1_header(&db)?;
+        let (binding, checksummed) = validate_header(&db)?;
         Ok(Self {
             db,
             binding,
+            checksummed,
             usage: Default::default(),
             backend: Some(guard),
         })
@@ -944,6 +992,10 @@ impl Store {
             "排空后仍有未完成的 GC"
         );
         tx.commit().map_err(map_commit_err)
+    }
+
+    pub fn checksummed(&self) -> bool {
+        self.checksummed
     }
 
     pub fn binding(&self) -> &BindingInfo {
@@ -1351,7 +1403,7 @@ impl Store {
                     counters.next_tx_seq =
                         counters.next_tx_seq.checked_add(1).context("tx_seq 溢出")?;
                     let new_gen = counters.next_write_gen;
-                    let mut maps = Mappings::open(&tx)?;
+                    let mut maps = Mappings::open(&tx, self.checksummed)?;
                     maps.cut(existing_ino, 0, existing.size, new_gen)?;
                     delta = maps.delta;
                     existing.size = 0;
@@ -1437,6 +1489,15 @@ impl Store {
         changes: SetAttr,
         now: Timestamp,
     ) -> Result<(InodeAttr, u64)> {
+        self.setattr_with_reader(inode, changes, now, None)
+    }
+    pub(crate) fn setattr_with_reader(
+        &self,
+        inode: u64,
+        changes: SetAttr,
+        now: Timestamp,
+        reader: Option<&integrity::Reader<'_>>,
+    ) -> Result<(InodeAttr, u64)> {
         let tx = self.begin_write()?;
         let mut delta = reservation::UsageDelta::default();
         let (attr, tx_seq) = {
@@ -1455,8 +1516,8 @@ impl Store {
                         .context("write_gen 溢出")?;
                     let new_gen = counters.next_write_gen;
                     if new_size < attr.size {
-                        let mut maps = Mappings::open(&tx)?;
-                        maps.cut(inode, new_size, attr.size, new_gen)?;
+                        let mut maps = Mappings::open(&tx, self.checksummed)?;
+                        maps.cut_with_reader(inode, new_size, attr.size, new_gen, reader)?;
                         delta = maps.delta;
                     }
                     attr.size = new_size;
@@ -1530,13 +1591,21 @@ impl Store {
         writes: &[(u64, u64, &[u8])],
         now: Timestamp,
     ) -> Result<Vec<(InodeAttr, u64)>> {
+        self.write_group_with_reader(writes, now, None)
+    }
+    pub(crate) fn write_group_with_reader(
+        &self,
+        writes: &[(u64, u64, &[u8])],
+        now: Timestamp,
+        reader: Option<&integrity::Reader<'_>>,
+    ) -> Result<Vec<(InodeAttr, u64)>> {
         let mut results = Vec::with_capacity(writes.len());
         let tx = self.begin_write()?;
         let delta = {
             let mut sb = tx.open_table(SUPERBLOCK)?;
             let mut counters = load_counters(&sb)?;
             let mut inodes = tx.open_table(INODES)?;
-            let mut maps = Mappings::open(&tx)?;
+            let mut maps = Mappings::open(&tx, self.checksummed)?;
             for &(inode, offset, data) in writes {
                 let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
                     err_with_kind(
@@ -1557,7 +1626,7 @@ impl Store {
                 counters.next_tx_seq =
                     counters.next_tx_seq.checked_add(1).context("tx_seq 溢出")?;
                 let new_gen = counters.next_write_gen;
-                maps.cut(inode, offset, end, new_gen)?;
+                maps.cut_with_reader(inode, offset, end, new_gen, reader)?;
                 let mut start = offset;
                 for mut bytes in data.chunks(STAGING_CHUNK) {
                     // Keep short final chunks intact: a non-aligned tail
@@ -1756,6 +1825,7 @@ impl Store {
         let attr = load_inode(&tx.open_table(INODES)?, inode)?;
         attr.require_regular_file()?;
         let extents = tx.open_table(EXTENTS)?;
+        let sums = self.checksummed.then(|| tx.open_table(SUMS)).transpose()?;
         static ZEROES: [u8; STREAM_CHUNK] = [0; STREAM_CHUNK];
         let mut buf = Vec::new();
         let mut cursor = 0u64;
@@ -1800,6 +1870,9 @@ impl Store {
                     buf.resize(take, 0);
                 }
                 read_zone(zone, physical + done, &mut buf[..take])?;
+                if let Some(s) = &sums {
+                    expected(s, key.value(), extent.value())?.verify(done, &buf[..take])?;
+                }
                 for chunk in buf[..take].chunks(STREAM_CHUNK) {
                     sink(chunk)?;
                 }
@@ -1839,8 +1912,35 @@ impl Store {
         })
     }
 
-    /// The final callback argument bounds optional forward reads to this
-    /// committed extent in the same transaction, excluding the requested bytes.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn probe_mapped(
+        &self,
+        inode: u64,
+        logical: u64,
+        mut refill: impl FnMut(u32, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        let tx = self.begin_read()?;
+        let attr = load_inode(&tx.open_table(INODES)?, inode)?;
+        attr.require_regular_file()?;
+        if logical >= attr.size {
+            return Ok(());
+        }
+        visit_runs(
+            &tx.open_table(EXTENTS)?,
+            inode,
+            logical..logical + 1,
+            attr.size,
+            |key, (_, _, pos), _, ahead| {
+                if let Some((z, p)) = pos {
+                    refill(z, p + (logical - key.1), ahead + 1)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// The callback receives a demanded range and the length of its optional
+    /// contiguous suffix. Both are resolved in this one read transaction.
     pub(crate) fn read_mapped(
         &self,
         inode: u64,
@@ -1855,29 +1955,67 @@ impl Store {
         if offset >= end {
             return Ok(Vec::new());
         }
-        let n = (end - offset) as usize;
+        let requested = offset..end;
+        let extents = tx.open_table(EXTENTS)?;
+        let sums = self.checksummed.then(|| tx.open_table(SUMS)).transpose()?;
+        let (offset, end) = if sums.is_some() {
+            integrity::bounds(&extents, inode, offset, end)?
+        } else {
+            (offset, end)
+        };
+        ensure!(end <= attr.size, StorageError::CorruptMetadata);
+        let n = usize::try_from(end - offset)?;
         let mut out = Vec::new();
         out.try_reserve_exact(n)?;
         out.resize(n, 0);
-        let extents = tx.open_table(EXTENTS)?;
         let staged = tx.open_table(STAGED)?;
-        for entry in extents.range(extent_range(&extents, inode, offset, end)?)? {
-            let (key, extent) = entry?;
-            let (_, start) = key.value();
-            let (length, _gen, location) = extent.value();
-            let lo = start.max(offset);
-            let hi = (start + length).min(end);
-            let dest = &mut out[(lo - offset) as usize..(hi - offset) as usize];
-            let skip = lo - start;
-            if let Some((zone, physical)) = location {
-                let ahead = (start + length).min(attr.size) - hi;
-                read_zone(zone, physical + skip, dest, ahead)?;
-            } else {
-                let value = staged.get(key.value())?.context("missing staged extent")?;
-                let (_, bytes) = value.value();
-                let skip = skip as usize;
-                dest.copy_from_slice(&bytes[skip..skip + dest.len()]);
+        visit_runs(
+            &extents,
+            inode,
+            offset..end,
+            attr.size,
+            |key, (length, write_gen, location), part, ahead| {
+                let lo = part.start;
+                let hi = part.end;
+                let skip = lo - key.1;
+                let dest = &mut out[(lo - offset) as usize..(hi - offset) as usize];
+                if let Some((zone, physical)) = location {
+                    read_zone(zone, physical + skip, dest, ahead)?;
+                } else {
+                    let value = staged.get(key)?.context("missing staged extent")?;
+                    let (generation, bytes) = value.value();
+                    ensure!(
+                        generation == write_gen && bytes.len() as u64 == length,
+                        StorageError::CorruptMetadata
+                    );
+                    let skip = skip as usize;
+                    dest.copy_from_slice(&bytes[skip..skip + dest.len()]);
+                }
+
+                Ok(())
+            },
+        )?;
+        if let Some(sums) = sums {
+            for row in extents.range(extent_range(&extents, inode, offset, end)?)? {
+                let (k, v) = row?;
+                let key = k.value();
+                let lo = key.1.max(offset);
+                let hi = key
+                    .1
+                    .checked_add(v.value().0)
+                    .context("extent overflow")?
+                    .min(end);
+                expected(&sums, key, v.value())?.verify(
+                    lo - key.1,
+                    &out[(lo - offset) as usize..(hi - offset) as usize],
+                )?;
             }
+            let skip = (requested.start - offset) as usize;
+            let len = (requested.end - requested.start) as usize;
+            if skip != 0 {
+                out.copy_within(skip..skip + len, 0);
+            }
+            out.truncate(len);
         }
         Ok(out)
     }
@@ -1917,6 +2055,7 @@ impl Store {
         }
         let tx = self.begin_read()?;
         let staged = tx.open_table(STAGED)?;
+        let sums = self.checksummed.then(|| tx.open_table(SUMS)).transpose()?;
         let mut single_blocks_only = true;
         for row in staged
             .range((*inodes.start(), 0)..=(*inodes.end(), u64::MAX))?
@@ -1937,6 +2076,10 @@ impl Store {
                 && (!aligned || (first.inode != inode && !single_blocks_only))
             {
                 break;
+            }
+            if let Some(s) = &sums {
+                expected(s, key.value(), (bytes.len() as u64, generation, None))?
+                    .verify(0, bytes)?;
             }
             batch.push(Pending {
                 inode,
@@ -1983,7 +2126,7 @@ impl Store {
                 ));
             }
             let inodes = tx.open_table(INODES)?;
-            let mut maps = Mappings::open(&tx)?;
+            let mut maps = Mappings::open(&tx, self.checksummed)?;
             let mut published = Vec::with_capacity(batch.len());
             let mut records = batch.iter().peekable();
             while let Some(p) = records.next() {
@@ -1993,6 +2136,7 @@ impl Store {
                 if live {
                     // Restore the original read window only when both snapshots
                     // are still current and adjacent in this physical append.
+                    let mut extra: &[u8] = &[];
                     if p.data.len() == STAGING_PREFIX
                         && let Some(tail) = records.peek()
                         && tail.data.len() as u64 == ALIGN
@@ -2002,11 +2146,23 @@ impl Store {
                         && maps.matches_pending(tail)?
                     {
                         length += ALIGN;
+                        extra = &tail.data;
                         records.next();
                         published.push(true);
                     }
                     maps.cut(p.inode, p.offset, p.offset + length, p.generation)?;
                     maps.add_zone((p.inode, p.offset), (zone, physical), length, p.generation)?;
+                    if let Some(sums) = &mut maps.sums {
+                        // matches_pending checked byte equality and cut validated
+                        // both records. No second full payload buffer is needed.
+                        integrity::put_parts(
+                            sums,
+                            (p.inode, p.offset),
+                            p.generation,
+                            &p.data,
+                            extra,
+                        )?;
+                    }
                 }
                 // A stale member still occupies its original physical slot.
                 physical = physical
@@ -2026,6 +2182,7 @@ impl Store {
 }
 
 struct Mappings<'tx> {
+    sums: Option<integrity::Sums<'tx>>,
     delta: reservation::UsageDelta,
     extents: Table<'tx, FileKey, ExtentValue>,
     staged: Table<'tx, FileKey, (u64, &'static [u8])>,
@@ -2049,8 +2206,9 @@ impl<'tx> Mappings<'tx> {
                 .is_some_and(|ext| ext.value() == (bytes.len() as u64, generation, None)))
     }
 
-    fn open(tx: &'tx WriteTransaction) -> Result<Self> {
+    fn open(tx: &'tx WriteTransaction, checked: bool) -> Result<Self> {
         Ok(Self {
+            sums: checked.then(|| tx.open_table(SUMS)).transpose()?,
             delta: reservation::UsageDelta::default(),
             extents: tx.open_table(EXTENTS)?,
             staged: tx.open_table(STAGED)?,
@@ -2064,6 +2222,9 @@ impl<'tx> Mappings<'tx> {
             self.staged.insert(key, (generation, bytes))?.is_none(),
             "duplicate staged extent"
         );
+        if let Some(s) = &mut self.sums {
+            integrity::put(s, key, generation, bytes)?;
+        }
         self.delta.added.add_record(bytes.len() as u64)?;
         self.extents
             .insert(key, (bytes.len() as u64, generation, None))?;
@@ -2127,6 +2288,16 @@ impl<'tx> Mappings<'tx> {
     }
 
     fn cut(&mut self, inode: u64, start: u64, end: u64, remnant_staged_gen: u64) -> Result<()> {
+        self.cut_with_reader(inode, start, end, remnant_staged_gen, None)
+    }
+    fn cut_with_reader(
+        &mut self,
+        inode: u64,
+        start: u64,
+        end: u64,
+        remnant_staged_gen: u64,
+        reader: Option<&integrity::Reader<'_>>,
+    ) -> Result<()> {
         let range = extent_range(&self.extents, inode, start, end)?;
         let mut removed = Vec::new();
         for entry in self.extents.range(range)? {
@@ -2138,6 +2309,42 @@ impl<'tx> Mappings<'tx> {
             let old_end = old_start + length;
             let left = start.saturating_sub(old_start);
             let right = old_end.saturating_sub(end);
+            if let Some(s) = &mut self.sums {
+                let check = expected(s, key, (length, old_gen, location))?;
+                s.remove(key)?;
+                match location {
+                    Some((zone, physical)) if left > 0 || right > 0 => {
+                        // The redb writer excludes GC publication while we read
+                        // this live mapping. Validate before signing remnants.
+                        let mut data = vec![0; length as usize];
+                        reader.context("切分已校验的盘映射需要引擎读取原数据")?(
+                            zone, physical, &mut data,
+                        )?;
+                        check.verify(0, &data)?;
+                        if left > 0 {
+                            integrity::put(s, key, old_gen, &data[..left as usize])?;
+                        }
+                        if right > 0 {
+                            integrity::put(
+                                s,
+                                (inode, end),
+                                old_gen,
+                                &data[(length - right) as usize..],
+                            )?;
+                        }
+                    }
+                    None => {
+                        let old = self.staged.get(key)?.context("missing staged extent")?;
+                        let (generation, data) = old.value();
+                        ensure!(
+                            generation == old_gen && data.len() as u64 == length,
+                            StorageError::CorruptMetadata
+                        );
+                        check.verify(0, data)?;
+                    }
+                    _ => (),
+                }
+            }
             self.extents.remove(key)?;
             if let Some((zone, physical)) = location {
                 self.remove_zone((zone, physical), length)?;
@@ -2200,6 +2407,74 @@ fn store_inode(inodes: &mut Table<'_, u64, &[u8]>, attr: &InodeAttr) -> Result<(
     Ok(())
 }
 
+// Resolve demand and contiguous look-ahead together. Only the caller
+// consumes bytes; speculative probes resolve locations, never dummy reads.
+fn visit_runs(
+    extents: &impl ReadableTable<FileKey, ExtentValue>,
+    inode: u64,
+    demand: Range<u64>,
+    size: u64,
+    mut visit: impl FnMut(FileKey, ExtentValue, Range<u64>, u64) -> Result<()>,
+) -> Result<()> {
+    let Range { start: offset, end } = demand;
+    let scan_end = end.saturating_add(READ_WINDOW_BYTES as u64).min(size);
+    let range = extent_range(extents, inode, offset, scan_end)?;
+    let mut rows = extents.range(range)?.peekable();
+    while let Some(entry) = rows.next() {
+        let (key, extent) = entry?;
+        let (_, start) = key.value();
+        if start >= end {
+            break;
+        }
+        let (length, _, location) = extent.value();
+        let lo = start.max(offset);
+        let mut run_end = start
+            .checked_add(length)
+            .ok_or(StorageError::CorruptMetadata)?;
+        let limit = lo.saturating_add(READ_WINDOW_BYTES as u64).min(size);
+        if let Some((zone, physical)) = location {
+            for _ in 1..MAX_READ_EXTENTS {
+                if run_end >= limit {
+                    break;
+                }
+                // Leave a non-neighbor (or a demand error) for the outer loop.
+                let Some(Ok((next_key, next))) = rows.peek() else {
+                    break;
+                };
+                if next_key.value() != (inode, run_end) {
+                    break;
+                }
+                let (len, _, Some((next_zone, next_pos))) = next.value() else {
+                    break;
+                };
+                // Never consume a row if part of its demanded bytes would
+                // have to be served by the next callback.
+                if zone != next_zone
+                    || physical.checked_add(run_end - start) != Some(next_pos)
+                    || (end > limit && len > limit - run_end)
+                {
+                    break;
+                }
+                run_end = run_end.saturating_add(len).min(limit);
+                rows.next();
+            }
+        }
+        let hi = run_end.min(end);
+
+        visit(
+            key.value(),
+            extent.value(),
+            lo..hi,
+            run_end.min(limit).saturating_sub(hi),
+        )?;
+        if hi == end {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 fn extent_range(
     extents: &impl ReadableTable<FileKey, ExtentValue>,
     inode: u64,
@@ -2213,7 +2488,11 @@ fn extent_range(
         .transpose()?
     {
         let (_, prev_start) = key.value();
-        if prev_start + extent.value().0 > start {
+        if prev_start
+            .checked_add(extent.value().0)
+            .ok_or(StorageError::CorruptMetadata)?
+            > start
+        {
             from = prev_start;
         }
     }
@@ -2332,6 +2611,61 @@ mod tests {
         assert_eq!(size, actual.len() as u64);
         assert_eq!(actual, [&[0; 5][..], &data, &[0; 3]].concat());
         assert_eq!(requests, [(1, 0, MIB), (1, MIB as u64, 17)]);
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_reads_join_only_logical_and_physical_neighbors_in_one_zone() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::create_v1(
+            &dir.path().join(DATABASE_FILE),
+            &test_identity(),
+            0,
+            0,
+            Timestamp::now(),
+        )?;
+        let inode = store.create_file("runs")?;
+        // A logical hole, a physical gap, a zone change and a staged overwrite.
+        for (block, zone, physical) in [
+            (0, 1, 0),
+            (1, 1, 1),
+            (3, 1, 2),
+            (4, 1, 4),
+            (5, 2, 5),
+            (6, 2, 6),
+        ] {
+            store.write(inode, block * ALIGN, &[1; 4096])?;
+            store.commit_flush(&store.pending(4096)?.unwrap(), zone, physical * ALIGN)?;
+        }
+        store.write(inode, 6 * ALIGN + 5, b"xy")?;
+        store.truncate(inode, 6 * ALIGN + 10)?;
+        let mut calls = Vec::new();
+        let mut read = |zone, off, buf: &mut [u8], ahead| {
+            calls.push((zone, off, buf.len(), ahead));
+            buf.fill(zone as u8);
+            Ok(())
+        };
+        store.read_mapped(inode, 3, 1, &mut read)?;
+        store.read_mapped(inode, 3 * ALIGN, 1, &mut read)?;
+        store.read_mapped(inode, 4 * ALIGN, 1, &mut read)?;
+        store.read_mapped(inode, 5 * ALIGN, 1, &mut read)?;
+        let got = store.read_mapped(inode, 3, 7 * ALIGN as usize, &mut read)?;
+        assert_eq!(
+            calls,
+            [
+                (1, 3, 1, 2 * ALIGN - 4),
+                (1, 2 * ALIGN, 1, ALIGN - 1),
+                (1, 4 * ALIGN, 1, ALIGN - 1),
+                (2, 5 * ALIGN, 1, ALIGN + 4),
+                (1, 3, 8189, 0),
+                (1, 2 * ALIGN, 4096, 0),
+                (1, 4 * ALIGN, 4096, 0),
+                (2, 5 * ALIGN, 4101, 0),
+                (2, 6 * ALIGN + 7, 3, 0),
+            ]
+        );
+        assert_eq!(&got[8189..8189 + 4096], &[0; 4096]);
+        assert_eq!(&got[got.len() - 5..], &[b'x', b'y', 2, 2, 2]);
         Ok(())
     }
 

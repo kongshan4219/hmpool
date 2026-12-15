@@ -217,7 +217,7 @@ fn reject_corrupt_gc(corrupt: impl FnOnce(&mut Mappings<'_>, u64) -> Result<()>)
     flush_at(&s, 3, 0)?;
     s.begin_gc(1, 2)?;
     let tx = s.begin_write()?;
-    corrupt(&mut Mappings::open(&tx)?, inode)?;
+    corrupt(&mut Mappings::open(&tx, false)?, inode)?;
     tx.commit()?;
 
     let error = s.gc_state().expect_err("authorized an unsafe RESET");

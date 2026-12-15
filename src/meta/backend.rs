@@ -141,6 +141,8 @@ impl StorageBackend for PinnedFile {
         }
     }
     fn sync_data(&self, _: bool) -> io::Result<()> {
+        #[cfg(test)]
+        super::PROFILE_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.file.sync_data()
     }
 }

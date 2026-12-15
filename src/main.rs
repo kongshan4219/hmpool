@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
+#[cfg(any(target_os = "linux", test))]
+mod install;
+
 const IO_CHUNK: usize = 1024 * 1024;
 const DEFAULT_ZONES: u32 = 8;
 const DEFAULT_ZONE_MIB: u32 = 64;
@@ -27,7 +30,7 @@ const DEFAULT_ZONE_MIB: u32 = 64;
 #[derive(Parser)]
 #[command(
     version,
-    about = "hmpool：单盘 HM-SMR 分区文件系统与模拟工具（Format v1）"
+    about = "hmpool：单盘 HM-SMR 分区文件系统与模拟工具（盘端 v1，元数据 v1/v2）"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -167,8 +170,40 @@ impl SimGeometry {
 }
 
 #[derive(Subcommand)]
+enum Manage {
+    /// 查看所有托管实例
+    List,
+    /// 挂载一个已有实例
+    Start { name: String },
+    /// 受控卸载一个实例
+    Stop { name: String },
+    /// 启用开机自启
+    Enable { name: String },
+    /// 取消开机自启
+    Disable { name: String },
+    /// 使用当前运行的新版程序升级所有托管实例，保留启停状态
+    Upgrade,
+    /// 注销指定实例，保留硬盘、元数据和挂载目录
+    Uninstall { name: String },
+}
+
+#[derive(Subcommand)]
 enum Command {
-    /// 显式初始化新的 Format v1 实例（Linux 块设备采用设备报告几何；Zone 0 为身份区）
+    /// Linux 交互式安装向导，支持只读预览、新盘安装、接管离线实例和强制初始化（清空整盘）
+    Install {
+        /// 仅预览新盘配置，不初始化、不写配置、不挂载
+        #[arg(long)]
+        preview: bool,
+    },
+    /// 管理已安装的单盘实例（Linux）
+    Manage {
+        #[command(subcommand)]
+        action: Manage,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Service { action: String, name: String },
+    /// 初始化盘端 v1、带文件校验的元数据 v2 实例（Linux 块设备采用设备报告几何；Zone 0 为身份区）
     Init {
         #[command(flatten)]
         target: PairTarget,
@@ -216,6 +251,21 @@ enum Command {
         /// 等待排空与收尾确认的超时时间（秒）
         #[arg(long, default_value_t = 30)]
         timeout: u64,
+    },
+    /// 在线巡检已挂载实例的文件数据，仅读取，不修复
+    Scrub {
+        mountpoint: PathBuf,
+        /// 每秒巡检的逻辑数据量上限（MiB）
+        #[arg(long,default_value_t=32,value_parser=clap::value_parser!(u32).range(1..=1024))]
+        rate_mib: u32,
+    },
+    /// 离线为旧实例建立校验基线，成功后旧版程序无法打开
+    EnableChecksums {
+        #[command(flatten)]
+        target: PairTarget,
+        /// 输入该实例的 UUID，确认信任当前内容（无法发现既有损坏）
+        #[arg(long)]
+        trust_current_data: uuid::Uuid,
     },
     /// 离线只读核对实例的身份绑定、格式版本、待刷状态与 Zone 写指针
     Inspect {
@@ -358,6 +408,26 @@ fn read_file(
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Install { preview } => {
+            #[cfg(target_os = "linux")]
+            install::run(preview)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = preview;
+                bail!("安装向导仅支持 Linux");
+            }
+        }
+        Command::Manage { action } => {
+            #[cfg(target_os = "linux")]
+            install::manage(action)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = action;
+                bail!("实例管理仅支持 Linux");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Command::Service { action, name } => install::service(&action, &name)?,
         Command::Init {
             target,
             geometry,
@@ -367,7 +437,7 @@ fn main() -> Result<()> {
             let engine = geometry.initialize(&device_dir, &meta_dir, device_id.as_deref())?;
             let id = engine.identity();
             println!(
-                "已初始化 Format v{} 实例\n  uuid={}\n  device_id={}\n  device={}\n  metadata={}\n  zones={} (identity_zone={}, first_data_zone={}) zone_capacity={}",
+                "已初始化 Format v{} 实例 metadata_version=2 checksums=crc32c\n  uuid={}\n  device_id={}\n  device={}\n  metadata={}\n  zones={} (identity_zone={}, first_data_zone={}) zone_capacity={}",
                 id.format_version,
                 id.instance_uuid,
                 id.device_id,
@@ -489,6 +559,27 @@ fn main() -> Result<()> {
                 bail!("受控卸载仅支持 Linux");
             }
         }
+        Command::Scrub {
+            mountpoint,
+            rate_mib,
+        } => {
+            validate_non_empty_path_ref(&mountpoint, "mountpoint")?;
+            #[cfg(target_os = "linux")]
+            fuse::scrub(&mountpoint, rate_mib)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = rate_mib;
+                bail!("在线巡检仅支持 Linux");
+            }
+        }
+        Command::EnableChecksums {
+            target,
+            trust_current_data,
+        } => {
+            let (d, m) = target.resolve()?;
+            let n = Engine::enable_checksums(&d, &m, trust_current_data)?;
+            println!("uuid={trust_current_data} metadata_version=2 checksums=crc32c extents={n}");
+        }
         Command::Inspect {
             target,
             verify_on_disk,
@@ -501,6 +592,14 @@ fn main() -> Result<()> {
                 report.identity.format_version,
                 report.identity.instance_uuid,
                 report.identity.device_id
+            );
+            println!(
+                "{}",
+                if inspector.checksummed() {
+                    "metadata_version=2 checksums=crc32c"
+                } else {
+                    "metadata_version=1 checksums=none"
+                }
             );
             println!(
                 "zones={} identity_zone={} first_data_zone={} zone_capacity={} tx_seq={} write_gen={}",

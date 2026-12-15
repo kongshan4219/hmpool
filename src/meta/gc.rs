@@ -227,6 +227,11 @@ fn advance(sb: &mut Table<'_, &str, &[u8]>) -> Result<()> {
     store_counters(sb, &counters)
 }
 
+pub(crate) struct GcSource {
+    pub extent: GcExtent,
+    pub checksum: Option<integrity::Expected>,
+}
+
 impl Store {
     /// Authorize crash recovery from one snapshot, including a full index check if a
     /// journal exists. The caller still excludes readers/appenders and verifies the reset.
@@ -285,6 +290,14 @@ impl Store {
 
     /// The sole appender has frozen both zones and checked the target's actual WP is zero.
     pub fn begin_gc(&self, victim: u32, target: u32) -> Result<Vec<GcExtent>> {
+        Ok(self
+            .gc_sources(victim, target)?
+            .into_iter()
+            .map(|s| s.extent)
+            .collect())
+    }
+
+    pub(crate) fn gc_sources(&self, victim: u32, target: u32) -> Result<Vec<GcSource>> {
         let geom = self.binding.geometry;
         ensure!(
             data_zone(geom, victim) && data_zone(geom, target) && victim != target,
@@ -311,7 +324,28 @@ impl Store {
                 .as_slice(),
             )?;
             advance(&mut sb)?;
+            // Capture the evidence before concurrent overwrite or unlink can change it.
+            let sums = self.checksummed.then(|| tx.open_table(SUMS)).transpose()?;
             snapshot
+                .into_iter()
+                .map(|extent| {
+                    let checksum = sums
+                        .as_ref()
+                        .map(|t| {
+                            expected(
+                                t,
+                                (extent.inode, extent.logical_offset),
+                                (
+                                    extent.length,
+                                    extent.generation,
+                                    Some((victim, extent.physical)),
+                                ),
+                            )
+                        })
+                        .transpose()?;
+                    Ok(GcSource { extent, checksum })
+                })
+                .collect::<Result<Vec<_>>>()?
         };
         tx.commit().map_err(map_commit_err)?;
         Ok(snapshot)
@@ -357,7 +391,7 @@ impl Store {
         let tx = self.begin_write()?;
         {
             let mut sb = tx.open_table(SUPERBLOCK)?;
-            let mut maps = Mappings::open(&tx)?;
+            let mut maps = Mappings::open(&tx, self.checksummed)?;
             ensure!(
                 checked_state(&sb, geom, &maps.reverse, &maps.valid)? == Some(state),
                 "GC copy round mismatch"

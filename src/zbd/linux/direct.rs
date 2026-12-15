@@ -53,6 +53,14 @@ fn read_blocks(file: &File, offset: u64, out: &mut [u8]) -> Result<()> {
 }
 
 pub(super) fn check_zero(file: &File, len: u64) -> Result<()> {
+    check_zero_with_progress(file, len, |_| {})
+}
+
+pub(super) fn check_zero_with_progress(
+    file: &File,
+    len: u64,
+    mut report: impl FnMut(u64),
+) -> Result<()> {
     let mut buf = Buffer([0; CHUNK]);
     let mut offset = 0;
     while offset < len {
@@ -68,6 +76,7 @@ pub(super) fn check_zero(file: &File, len: u64) -> Result<()> {
             ));
         }
         offset += n as u64;
+        report(offset);
     }
     Ok(())
 }
@@ -131,6 +140,21 @@ mod tests {
                 Some(StorageError::NoSpace)
             );
         }
+    }
+
+    #[test]
+    fn zero_check_only_reports_verified_chunks() -> Result<()> {
+        let file = tempfile::tempfile()?;
+        let len = CHUNK as u64 + ALIGN;
+        file.set_len(len)?;
+        let mut verified = Vec::new();
+        check_zero_with_progress(&file, len, |n| verified.push(n))?;
+        assert_eq!(verified, [CHUNK as u64, len]);
+        file.write_all_at(&[1], len - 1)?;
+        verified.clear();
+        assert!(check_zero_with_progress(&file, len, |n| verified.push(n)).is_err());
+        assert_eq!(verified, [CHUNK as u64]);
+        Ok(())
     }
 
     #[test]

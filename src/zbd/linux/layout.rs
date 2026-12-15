@@ -1,13 +1,13 @@
+#[cfg(target_os = "linux")]
 use super::direct::{check_zero, read_bytes};
 use crate::error::{StorageError, err_with_kind};
 use crate::zbd::{ALIGN, IDENTITY_HEADER_LEN, ZoneGeometry, ZoneInfo};
 use anyhow::{Result, ensure};
+#[cfg(target_os = "linux")]
 use std::fs::File;
 
 pub(super) const SECTOR: u64 = 512;
-pub(super) const CONVENTIONAL: u8 = 1;
-const SEQWRITE_REQ: u8 = 2;
-pub(super) const EMPTY: u8 = 1;
+pub(super) use crate::zbd::uapi_codes::{CONVENTIONAL, EMPTY, SEQWRITE_REQ};
 pub(super) const FULL: u8 = 0xe;
 
 fn invalid(zone: usize, reason: &str, report: &ZoneInfo) -> anyhow::Error {
@@ -64,7 +64,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn new(zones: Vec<ZoneInfo>, logical: u32, granularity: u32) -> Result<Self> {
+    pub(super) fn check_io_sizes(logical: u32, granularity: u32) -> Result<()> {
         for (name, size) in [
             ("logical_block_size", logical),
             ("zone_write_granularity", granularity),
@@ -74,6 +74,11 @@ impl Layout {
                 "Format v1: {name}={size} is incompatible with {ALIGN}-byte I/O"
             );
         }
+        Ok(())
+    }
+
+    pub fn new(zones: Vec<ZoneInfo>, logical: u32, granularity: u32) -> Result<Self> {
+        Self::check_io_sizes(logical, granularity)?;
         ensure!(
             zones.len() >= 2,
             "Format v1 requires Zone 0 and at least one sequential data zone"
@@ -121,6 +126,7 @@ impl Layout {
         })
     }
 
+    #[cfg(target_os = "linux")]
     /// Never reset, finish or otherwise 'prepare' a nonempty medium.
     pub fn blank(&self, file: &File) -> Result<()> {
         for (i, z) in self.zones.iter().enumerate() {
@@ -155,6 +161,7 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::zbd::ALIGN;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::FileExt;
 
     fn zones() -> Vec<ZoneInfo> {
@@ -215,6 +222,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn empty_sequential_zone_zero_can_read_as_erased_ff_but_never_as_an_identity() -> Result<()> {
         let file = tempfile::tempfile()?;
@@ -248,6 +256,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn format_checks_the_whole_conventional_identity_zone_and_all_reported_conditions() -> Result<()>
     {

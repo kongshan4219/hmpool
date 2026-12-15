@@ -21,8 +21,12 @@ use crate::engine::{Engine, StagedSummary};
 mod control;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod scrub;
+#[cfg(any(target_os = "linux", test))]
+mod writes;
 #[cfg(target_os = "linux")]
-pub use control::{control_directory, unmount};
+pub use control::{control_directory, scrub, unmount};
 
 #[cfg(target_os = "linux")]
 pub use linux::{BackgroundMount, MountedSession, mount_session, spawn_session};

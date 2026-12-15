@@ -35,6 +35,33 @@ fn high_water_drains_multiple_batches_to_low_water_before_timer() -> Result<()> 
 }
 
 #[test]
+fn large_group_starts_a_flush_with_a_full_batch_above_low_water() -> Result<()> {
+    let dir = tempdir()?;
+    let (d, m) = (dir.path().join("d"), dir.path().join("m"));
+    let e = Engine::create_pair(&d, &m, 6, 16 * CAP, None, paused())?;
+    let a = e.create_file("a")?;
+    let b = e.create_file("b")?;
+    let data = vec![1; CAP as usize];
+    for i in 0..8 {
+        e.write(a, i * CAP, &data)?;
+        e.write(b, i * CAP, &data)?;
+    }
+    for i in [8, 9] {
+        assert!(!e.control.lock()?.schedule.running());
+        assert!(matches!(
+            e.try_block_appends(&[(a, i * CAP, &data), (b, i * CAP, &data)])?,
+            AppendGroup::Committed(_)
+        ));
+    }
+    assert!(e.control.lock()?.schedule.running());
+    assert_eq!(e.flush_append_count(), 0);
+    assert!(e.storage.flush_one()?);
+    assert_eq!(e.staged_summary()?.bytes, 16 * CAP);
+    assert!(!e.control.lock()?.schedule.running());
+    Ok(())
+}
+
+#[test]
 fn high_water_wakes_worker_without_pressure_or_timer() -> Result<()> {
     let dir = tempdir()?;
     let (d, m) = (dir.path().join("d"), dir.path().join("m"));
@@ -144,31 +171,123 @@ fn grouped_appends_only_accept_independent_funded_writes() -> Result<()> {
     let b = e.create_file("b")?;
     let start = e.current_tx_seq()?;
     let writes: [(u64, u64, &[u8]); 2] = [(a, 0, &[1; 4096]), (b, 0, &[2; 4096])];
-    assert!(e.try_block_appends(&[writes[0], writes[0]])?.is_none());
-    assert!(
-        e.try_block_appends(&[writes[0], (b, ALIGN, &[2; 4096])])?
-            .is_none()
-    );
-    assert!(
-        e.try_block_appends(&[writes[0], (b, 0, &[2; 4095])])?
-            .is_none()
-    );
+    assert!(matches!(
+        e.try_block_appends(&[writes[0], writes[0]])?,
+        AppendGroup::Single
+    ));
+    assert!(matches!(
+        e.try_block_appends(&[writes[0], (b, ALIGN, &[2; 4096])])?,
+        AppendGroup::Single
+    ));
+    assert!(matches!(
+        e.try_block_appends(&[writes[0], (b, 0, &[2; 4095])])?,
+        AppendGroup::Single
+    ));
     assert_eq!(e.current_tx_seq()?, start);
-    let saved = e.try_block_appends(&writes)?.unwrap();
+    let AppendGroup::Committed(saved) = e.try_block_appends(&writes)? else {
+        panic!("funded appends")
+    };
     assert_eq!(saved[0].1, start + 1);
     assert_eq!(saved[1].1, start + 2);
     assert_eq!(saved[1].0.generation, saved[0].0.generation + 1);
     let next = [(a, ALIGN, writes[0].2), (b, ALIGN, writes[1].2)];
-    assert!(e.try_block_appends(&next)?.is_none());
+    assert!(matches!(e.try_block_appends(&next)?, AppendGroup::Wait));
     assert_eq!(e.staged_summary()?.bytes, 2 * ALIGN);
     e.flush()?;
     assert_eq!(e.flush_append_count(), 1);
-    assert!(e.try_block_appends(&writes)?.is_none());
-    assert!(e.try_block_appends(&next)?.is_some());
+    assert!(matches!(e.try_block_appends(&writes)?, AppendGroup::Single));
+    assert!(matches!(
+        e.try_block_appends(&next)?,
+        AppendGroup::Committed(_)
+    ));
     drop(e);
     let e = Engine::open_pair(&d, &m)?;
     assert_eq!(e.read(a, 0, 8192)?, [1; 8192]);
     assert_eq!(e.read(b, 0, 8192)?, [2; 8192]);
+    Ok(())
+}
+
+#[test]
+fn group_admission_checks_both_budgets_and_the_transaction_bound() -> Result<()> {
+    let full = vec![1; CAP as usize];
+    // Vary SSD quota and usable device space independently. One existing
+    // block must prevent the two full appends even though either fits.
+    for (zones, quota) in [(6, 2 * CAP), (4, 8 * CAP)] {
+        let dir = tempdir()?;
+        let (d, m) = (dir.path().join("d"), dir.path().join("m"));
+        let opts = EngineOptions {
+            cache_limit_bytes: quota,
+            ..paused()
+        };
+        let e = Engine::create_pair(&d, &m, zones, CAP, None, opts)?;
+        let a = e.create_file("a")?;
+        let b = e.create_file("b")?;
+        e.write(a, 0, &[7; 4096])?;
+        let seq = e.current_tx_seq()?;
+        assert!(matches!(
+            e.try_block_appends(&[(a, ALIGN, &full), (b, 0, &full)])?,
+            AppendGroup::Single
+        ));
+        assert_eq!(e.current_tx_seq()?, seq);
+        assert_eq!(e.staged_summary()?.bytes, ALIGN);
+        assert!(matches!(
+            e.try_block_appends(&[(a, ALIGN, &full), (b, 0, &full[4096..])])?,
+            AppendGroup::Committed(_)
+        ));
+        assert_eq!(e.staged_summary()?.bytes, 2 * CAP);
+    }
+    let dir = tempdir()?;
+    let (d, m) = (dir.path().join("d"), dir.path().join("m"));
+    let e = Engine::create_pair(&d, &m, 8, CAP, None, paused())?;
+    let mut writes = Vec::new();
+    for i in 0..5 {
+        writes.push((e.create_file(&format!("f{i}"))?, 0, full.as_slice()));
+    }
+    let seq = e.current_tx_seq()?;
+    assert!(matches!(e.try_block_appends(&writes)?, AppendGroup::Single));
+    assert_eq!(e.current_tx_seq()?, seq);
+    assert!(matches!(
+        e.try_block_appends(&writes[..4])?,
+        AppendGroup::Committed(_)
+    ));
+    assert_eq!(e.staged_summary()?.bytes, 4 * CAP);
+    Ok(())
+}
+
+#[test]
+fn large_appends_share_one_sync_and_recover_before_flush() -> Result<()> {
+    let dir = tempdir()?;
+    let (d, m) = (dir.path().join("d"), dir.path().join("m"));
+    let e = Engine::create_pair(&d, &m, 6, CAP, None, paused())?;
+    let a = e.create_file("a")?;
+    let b = e.create_file("b")?;
+    e.write(b, 0, &[7; 4096])?;
+    let start = e.current_tx_seq()?;
+    drop(e);
+    let (e, dev, meta) = Engine::open_crash_pair(&d, &m, paused())?;
+    let full = vec![1; CAP as usize];
+    let half = vec![2; CAP as usize / 2];
+    let before = meta.sync_calls_seen();
+    let AppendGroup::Committed(saved) = e.try_block_appends(&[(a, 0, &full), (b, ALIGN, &half)])?
+    else {
+        panic!("aligned appends should share a commit")
+    };
+    assert_eq!(meta.sync_calls_seen() - before, 1);
+    assert_eq!((saved[0].1, saved[1].1), (start + 1, start + 2));
+    assert_eq!(saved[0].0.generation + 1, saved[1].0.generation);
+    assert_eq!(e.staged_summary()?.bytes, CAP + CAP / 2 + ALIGN);
+    let (cd, cm) = (dir.path().join("cold-d"), dir.path().join("cold-m"));
+    dev.export_durable_to_dir(&cd)?;
+    meta.export_durable_to_dir(&cm)?;
+    let cold = Engine::open_pair_with_options(&cd, &cm, paused())?;
+    assert_eq!(cold.current_tx_seq()?, start + 2);
+    assert_eq!(cold.read(a, 0, full.len())?, full);
+    assert_eq!(cold.read(b, ALIGN, half.len())?, half);
+    cold.flush()?;
+    cold.close()?;
+    let disk = Engine::open_inspector_pair(&cd, &cm)?;
+    assert_eq!(disk.read_on_disk_only(a)?, full);
+    assert_eq!(disk.read_on_disk_only(b)?, [vec![7; 4096], half].concat());
     Ok(())
 }
 
@@ -187,7 +306,7 @@ fn grouped_appends_recover_one_durable_root_across_sync_failure() -> Result<()> 
         meta.arm_sync_gate(stage);
         let worker = e.clone();
         let write = thread::spawn(move || {
-            worker.try_block_appends(&[(a, 0, &[1; 4096]), (b, 0, &[2; 4096])])
+            worker.try_block_appends(&[(a, 0, &vec![1; CAP as usize]), (b, 0, &[2; 4096])])
         });
         meta.wait_for_gate_hit(Duration::from_secs(5))?;
         assert!(!write.is_finished());
@@ -200,10 +319,10 @@ fn grouped_appends_recover_one_durable_root_across_sync_failure() -> Result<()> 
         let cold = Engine::open_pair_with_options(&cd, &cm, paused())?;
         let saved = stage == MetaSyncStage::AfterSync;
         assert_eq!(cold.current_tx_seq()?, seq + if saved { 2 } else { 0 });
-        for (ino, byte) in [(a, 1), (b, 2)] {
+        for (ino, byte, len) in [(a, 1, CAP as usize), (b, 2, 4096)] {
             assert_eq!(
-                cold.read(ino, 0, 4096)?,
-                vec![byte; if saved { 4096 } else { 0 }]
+                cold.read(ino, 0, len)?,
+                vec![byte; if saved { len } else { 0 }]
             );
         }
     }
@@ -476,5 +595,26 @@ fn sector_short_wp_with_live_prefix_recovers_already_accepted_write() -> Result<
     let cold = Engine::open_inspector_pair(&d, &m)?;
     assert_eq!(cold.read_on_disk_only(keep)?, prefix);
     assert_eq!(cold.read_on_disk_only(fresh)?, vec![9; 4096]);
+    Ok(())
+}
+
+#[test]
+fn gc_rejects_a_corrupt_source_before_reset() -> Result<()> {
+    let dir = tempdir()?;
+    let (d, m) = (dir.path().join("d"), dir.path().join("m"));
+    let e = Engine::create_pair(&d, &m, 4, CAP, None, paused())?;
+    let inode = e.create_file("damaged")?;
+    e.write(inode, 0, &[8; 8192])?;
+    e.flush()?;
+    e.close()?;
+    let file = crate::zbd::zone_path(&d, 1);
+    let mut data = std::fs::read(&file)?;
+    data[7] ^= 1;
+    std::fs::write(&file, &data)?;
+    let e = Engine::open_pair_with_options(&d, &m, paused())?;
+    let moved = e.storage.reclaim_zone(1, Some(2));
+    assert!(moved.is_err(), "GC accepted corrupt source");
+    assert_eq!(std::fs::read(&file)?, data);
+    assert!(!e.storage.store.gc_state()?.unwrap().published);
     Ok(())
 }

@@ -30,6 +30,11 @@ pub(crate) struct WriteProgress {
 }
 
 impl WriteProgress {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn can_group(&self) -> bool {
+        self.count == 0
+    }
+
     pub(crate) fn result(&self) -> Result<(InodeAttr, u64, usize)> {
         let (attr, seq) = self.last.context("缺少已提交的写入结果")?;
         Ok((attr, seq, self.count))
@@ -319,7 +324,7 @@ impl Storage {
         let mut target_end = 0;
         let mut published = None;
         if let Some(target) = work {
-            let live = self.store.begin_gc(victim, target)?;
+            let live = self.store.gc_sources(victim, target)?;
             let copies = self.copy_extents(target, live)?;
             target_end = self.device()?.zone_write_pointers()?[target as usize];
             self.hooks.on_gc_copied(victim, target);
@@ -354,19 +359,44 @@ impl Storage {
         Ok(())
     }
 
-    fn copy_extents(&self, target: u32, live: Vec<GcExtent>) -> Result<Vec<(GcExtent, u64)>> {
+    fn copy_extents(
+        &self,
+        target: u32,
+        live: Vec<crate::meta::GcSource>,
+    ) -> Result<Vec<(GcExtent, u64)>> {
         let mut copies = Vec::with_capacity(live.len());
         let mut buffer = Vec::new();
         let mut flushed = 0;
-        for extent in live {
+        let mut verified = Vec::new();
+        for source in live {
+            let extent = source.extent;
+            if let Some(sum) = &source.checksum {
+                verified.resize(extent.length as usize, 0);
+                self.device()?
+                    .read(extent.zone, extent.physical, &mut verified)?;
+                sum.verify(0, &verified).with_context(|| {
+                    format!(
+                        "GC source zone={} physical={}",
+                        extent.zone, extent.physical
+                    )
+                })?;
+            }
             copies.push((extent, flushed + buffer.len() as u64));
             let mut copied = 0;
             while copied < extent.length {
                 let start = buffer.len();
                 let count = (extent.length - copied).min((BATCH_BYTES - start) as u64) as usize;
                 buffer.resize(start + count, 0);
-                self.device()?
-                    .read(extent.zone, extent.physical + copied, &mut buffer[start..])?;
+                if source.checksum.is_some() {
+                    let i = copied as usize;
+                    buffer[start..].copy_from_slice(&verified[i..i + count]);
+                } else {
+                    self.device()?.read(
+                        extent.zone,
+                        extent.physical + copied,
+                        &mut buffer[start..],
+                    )?;
+                }
                 copied += count as u64;
                 if buffer.len() == BATCH_BYTES {
                     ensure!(
@@ -388,53 +418,93 @@ impl Storage {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) enum AppendGroup {
+    Single,
+    Wait,
+    // Strictly shorter hint, not a reservation. Recheck under the lock.
+    Prefix(usize),
+    Committed(Vec<(InodeAttr, u64)>),
+}
+
 impl Engine {
     /// A set of disjoint, whole-block appends has an exact additive cost:
     /// none cuts an existing record or invalidates an in-flight prefix.
-    /// None means no admission and no mutation; retry individually.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn try_block_appends(
-        &self,
-        writes: &[(u64, u64, &[u8])],
-    ) -> Result<Option<Vec<(InodeAttr, u64)>>> {
-        if writes.len() < 2 {
-            return Ok(None);
+    pub(crate) fn try_block_appends(&self, writes: &[(u64, u64, &[u8])]) -> Result<AppendGroup> {
+        if !(2..=MAX_GROUP_WRITES).contains(&writes.len()) {
+            return Ok(AppendGroup::Single);
         }
         let mut state = self.control.lock()?;
         state.check_fault()?;
+        let mut bytes = 0;
         for (i, &(inode, offset, data)) in writes.iter().enumerate() {
-            if data.len() != ALIGN as usize
+            if data.is_empty()
+                || data.len() > MAX_GROUP_BYTES - bytes
+                || !data.len().is_multiple_of(ALIGN as usize)
                 || !offset.is_multiple_of(ALIGN)
-                || offset.checked_add(ALIGN).is_none()
+                || offset.checked_add(data.len() as u64).is_none()
                 || writes[..i].iter().any(|w| w.0 == inode)
                 || !self
                     .stat(inode)?
                     .is_some_and(|attr| attr.kind == InodeKind::RegularFile && attr.size == offset)
             {
-                return Ok(None);
+                return Ok(AppendGroup::Single);
             }
+            bytes += data.len();
         }
         let store = &self.storage.store;
         let usage = store.batch_usage(None, state.flight.as_deref().unwrap_or_default())?;
-        let bytes = writes.len() as u64 * ALIGN;
+        // All staging splits, including 1020 KiB + 4 KiB, stay block aligned.
+        let bytes = bytes as u64;
         let needed = usage
             .reserved_bytes
             .checked_add(bytes)
             .context("append reservation overflow")?;
-        if self.control.cache_limit.saturating_sub(usage.staged_bytes) < bytes
-            || state.space.direct_up_to(needed) < needed
-        {
-            return Ok(None);
+        // Leave device pressure, GC and any partial progress to admit_piece.
+        if state.space.direct_up_to(needed) < needed {
+            return Ok(AppendGroup::Single);
         }
+        let free = self.control.cache_limit.saturating_sub(usage.staged_bytes);
+        if free < bytes {
+            #[cfg(test)]
+            self.storage.hooks.on_append_check(writes, Some(free));
+            let mut left = free;
+            let mut fit = 0;
+            for (_, _, data) in writes {
+                let Some(next) = left.checked_sub(data.len() as u64) else {
+                    break;
+                };
+                left = next;
+                fit += 1;
+            }
+            if fit >= 2 {
+                return Ok(AppendGroup::Prefix(fit));
+            }
+            // No member could progress, even alone. Larger-than-limit writes
+            // must still try the usual bounded piece before they can sleep.
+            if writes.iter().all(|w| {
+                let len = w.2.len() as u64;
+                len > free && len <= self.control.cache_limit
+            }) {
+                self.request_space(&mut state);
+                return Ok(AppendGroup::Wait);
+            }
+            return Ok(AppendGroup::Single);
+        }
+        #[cfg(test)]
+        self.storage.hooks.on_append_check(writes, None);
         let result = store.write_group(writes, Timestamp::now());
         if result.is_ok() {
-            state
-                .schedule
-                .admitted(usage.staged_bytes + bytes, self.control.cache_limit);
+            state.schedule.admitted_group(
+                usage.staged_bytes + bytes,
+                self.control.cache_limit,
+                bytes,
+            );
         }
         state.record_metadata_result(&result);
         self.control.changed(&mut state);
-        result.map(Some)
+        result.map(AppendGroup::Committed)
     }
 
     pub(super) fn setattr_with_space(
@@ -466,7 +536,12 @@ impl Engine {
                 }
             }
             // Do not gate setattr on write faults: shrinking must still release space.
-            break store.setattr(inode, changes, Timestamp::now());
+            break store.setattr_with_reader(
+                inode,
+                changes,
+                Timestamp::now(),
+                Some(&|z, p, b| self.storage.device()?.read(z, p, b)),
+            );
         };
         state.record_metadata_result(&result);
         self.control.changed(&mut state);
@@ -543,6 +618,13 @@ impl Engine {
         self.admit_piece(inode, offset, data, writeback, wait, false)
     }
 
+    fn request_space(&self, state: &mut WorkerState) {
+        if !state.pressure {
+            state.pressure = true;
+            self.control.condvar.notify_all();
+        }
+    }
+
     fn admit_piece(
         &self,
         inode: u64,
@@ -568,11 +650,27 @@ impl Engine {
             )?;
             let direct = state.space.direct_up_to(usage.reserved_bytes);
             let needs_gc = usage.reserved_bytes > direct;
+            #[cfg(test)]
+            if !wait && !needs_gc && !writeback && !data.is_empty() {
+                let short = (usage.staged_bytes > self.control.cache_limit).then(|| {
+                    self.control
+                        .cache_limit
+                        .saturating_sub(usage.staged_bytes.saturating_sub(data.len() as u64))
+                });
+                self.storage
+                    .hooks
+                    .on_append_check(&[(inode, offset, data)], short);
+            }
             if data.is_empty() || (!needs_gc && usage.staged_bytes <= self.control.cache_limit) {
-                let result =
-                    self.storage
-                        .store
-                        .write_with_stat(inode, offset, data, Timestamp::now());
+                let result = self
+                    .storage
+                    .store
+                    .write_group_with_reader(
+                        &[(inode, offset, data)],
+                        Timestamp::now(),
+                        Some(&|z, p, b| self.storage.device()?.read(z, p, b)),
+                    )
+                    .map(|v| v[0]);
                 if result.is_ok() && !data.is_empty() {
                     state
                         .schedule
@@ -616,10 +714,7 @@ impl Engine {
                 }
                 state.reclaim |= reclaimable > 0;
             }
-            if !state.pressure {
-                state.pressure = true;
-                self.control.condvar.notify_all();
-            }
+            self.request_space(&mut state);
             if !wait {
                 return Ok(None);
             }

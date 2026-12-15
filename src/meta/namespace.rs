@@ -313,7 +313,7 @@ impl Store {
 
     fn reap_ids(&self, ids: impl IntoIterator<Item = u64>, forget: bool) -> Result<()> {
         let tx = self.begin_write()?;
-        let mut maps = Mappings::open(&tx)?;
+        let mut maps = Mappings::open(&tx, self.checksummed)?;
         let mut inodes = tx.open_table(INODES)?;
         let mut sb = tx.open_table(SUPERBLOCK)?;
         let mut counters = load_counters(&sb)?;

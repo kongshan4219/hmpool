@@ -2,7 +2,7 @@
 //! report a successful drain, ordinary detach and checked backend close.
 mod runtime;
 
-use super::FuseHooks;
+use super::{FuseHooks, scrub::Job};
 pub use crate::config::control_directory;
 use crate::{config::PoolConfig, engine::Engine};
 use anyhow::{Context, Result, bail, ensure};
@@ -50,6 +50,8 @@ fn reply_error(stream: &mut UnixStream, err: &anyhow::Error) {
 }
 
 pub(super) struct ControlServer {
+    engine: std::sync::Weak<Engine>,
+    scrub: Option<Job>,
     registry: Registry,
     listener: UnixListener,
     owner: Option<File>,
@@ -64,7 +66,7 @@ impl ControlServer {
         mount: &Path,
         device: &Path,
         metadata: &Path,
-        engine: &Engine,
+        engine: &Arc<Engine>,
         hooks: Arc<dyn FuseHooks>,
     ) -> Result<Self> {
         let mount = Location::capture(mount)?;
@@ -120,6 +122,8 @@ impl ControlServer {
         let listener = UnixListener::bind(registry.socket(&record.generation))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
+            engine: Arc::downgrade(engine),
+            scrub: None,
             registry,
             owner: Some(owner),
             _underlay: underlay,
@@ -176,17 +180,27 @@ impl ControlServer {
         stream: &mut UnixStream,
         prepare: &mut impl FnMut(Instant) -> Result<()>,
         resume: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let hello = receive(stream, Instant::now() + Duration::from_secs(2))?;
         let (token, millis) = hello.split_once(' ').context("无效的控制请求")?;
         ensure!(token == self.record.generation, "控制会话已换代");
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(millis.parse()?))
-            .context("无效超时")?;
         ensure!(
             self.record.phase == Phase::Serving && self.record.attached()?,
             "原实例未在目标挂载上服务"
         );
+        if let Some(rate) = millis.strip_prefix("SCRUB ") {
+            ensure!(
+                self.scrub.as_ref().is_none_or(Job::finished),
+                "该实例正在巡检"
+            );
+            let engine = self.engine.upgrade().context("挂载会话已关闭")?;
+            self.scrub = Some(Job::start(engine, stream.try_clone()?, rate.parse()?)?);
+            return Ok(false);
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(millis.parse()?))
+            .context("无效超时")?;
+        drop(self.scrub.take());
         prepare(deadline).context("关门与排空失败")?;
         if let Err(err) = self.detach(stream, deadline) {
             if self.record.attached()? {
@@ -197,7 +211,7 @@ impl ControlServer {
             }
             return Err(err);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn supervise(
@@ -215,7 +229,8 @@ impl ControlServer {
                     Ok((mut stream, _)) => {
                         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
                         match self.attempt(&mut stream, &mut prepare, &mut resume) {
-                            Ok(()) => waiting = Some(stream),
+                            Ok(true) => waiting = Some(stream),
+                            Ok(false) => (),
                             Err(err) => reply_error(&mut stream, &err),
                         }
                         continue;
@@ -227,6 +242,7 @@ impl ControlServer {
             }
             thread::sleep(POLL_INTERVAL);
         }
+        drop(self.scrub.take());
         let joined = join_and_check();
         if self.record.phase != Phase::Detached {
             let result = joined.and(close());
@@ -291,6 +307,40 @@ fn recover_closed(record: &Record) -> Result<()> {
 }
 
 /// A missing mount, dead daemon, EOF, or successful fusermount alone can never ACK a handoff.
+/// Connect only to the caller's existing, generation-bound control endpoint.
+/// Never hold the unmount request lock for the duration of a scan.
+pub fn scrub(mount: &Path, rate_mib: u32) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let path = mount.canonicalize().context("定位巡检挂载点")?;
+    let registry = Registry::at(&path, false)?;
+    let record = registry.read()?;
+    record.check_config(&path, None)?;
+    ensure!(
+        record.phase == Phase::Serving && record.attached()?,
+        "目标没有对应的在线实例"
+    );
+    let mut stream =
+        UnixStream::connect(registry.socket(&record.generation)).context("连接巡检控制会话")?;
+    writeln!(stream, "{} SCRUB {rate_mib}", record.generation)?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        reader.by_ref().take(8192).read_line(&mut line)?;
+        ensure!(line.ends_with('\n'), "巡检会话中断或答复过长");
+        let msg = line.trim_end();
+        if msg.starts_with("PROGRESS ") {
+            eprintln!("{msg}");
+            continue;
+        }
+        ensure!(
+            msg.starts_with(&format!("DONE uuid={} ", record.uuid)),
+            "{msg}"
+        );
+        println!("{msg}");
+        return Ok(());
+    }
+}
+
 pub fn unmount(mount: &Path, config: Option<&PoolConfig>, timeout: Duration) -> Result<String> {
     let deadline = Instant::now()
         .checked_add(timeout)

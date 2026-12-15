@@ -9,8 +9,23 @@ use crate::error::{StorageError, err_with_kind};
 mod crash;
 mod file;
 pub mod identity;
+mod install;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod reset;
+#[cfg(any(target_os = "linux", test))]
+#[path = "linux/window.rs"]
+mod window;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use window::Lookup;
+#[cfg(any(target_os = "linux", test))]
+#[doc(hidden)]
+pub use window::{ReadCache, Refill};
+// Exercise the same ZBD operations without Linux ioctls.
+#[cfg(all(test, not(target_os = "linux")))]
+#[path = "linux/fixture.rs"]
+mod fixture;
 
 pub use crash::{CrashDeviceController, CrashZoneDevice, DeviceGateHit, DeviceGateStage};
 pub use file::{FileZbd, is_legacy_device_dir, probe_device_dir, zone_path};
@@ -19,8 +34,12 @@ pub use identity::{
     IDENTITY_HEADER_LEN, IDENTITY_ZONE_DEFAULT, LEGACY_GEOMETRY_MAGIC, LEGACY_INSTANCE_LOCK_FILE,
     OnDiskIdentity, ZoneGeometry,
 };
+pub use install::{InstallRegion, ResetStage};
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxFormat, LinuxZbd};
+pub use linux::{LinuxFormat, LinuxZbd, WholeDiskReset};
+
+/// Upper bound for metadata lookahead and a single contiguous device read.
+pub(crate) const READ_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
 /// Common interface for sequential devices (Linux blocks, simulated files and crash model).
 pub trait ZoneDevice: Send {
@@ -69,8 +88,22 @@ pub trait ZoneDevice: Send {
     fn close(self: Box<Self>) -> Result<()>;
     /// Reads bytes within a zone's physical write pointer. Empty read at WP validates tail reachability.
     fn read(&self, zone: u32, offset: u64, buf: &mut [u8]) -> Result<()>;
-    /// Foreground read of a committed mapping. At most `ahead` additional bytes
-    /// belong to this same extent. Inspection, GC and tail probes always use `read`.
+    /// Optional engine-only handle to already verified physical suffixes.
+    #[cfg(any(target_os = "linux", test))]
+    #[doc(hidden)]
+    fn read_cache(&self) -> Option<ReadCache> {
+        None
+    }
+    /// Optional continuation after the engine revalidated the mapping.
+    #[cfg(any(target_os = "linux", test))]
+    #[doc(hidden)]
+    fn refill(&mut self, _hint: Refill, _mapped: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Foreground read of a published run in one data zone. The caller must
+    /// protect the snapshot from RESET for the entire call, including up to
+    /// `ahead` contiguous mapped bytes. A WP alone never authorizes a read.
+    /// Inspection, GC and tail probes use `read` with live verification.
     fn read_mapped(&mut self, zone: u32, offset: u64, buf: &mut [u8], _ahead: u64) -> Result<()> {
         self.read(zone, offset, buf)
     }
@@ -211,6 +244,13 @@ pub struct ZoneInfo {
     pub wp_sector: u64,
     pub zone_type: u8,
     pub condition: u8,
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod uapi_codes {
+    pub const CONVENTIONAL: u8 = 1;
+    pub const SEQWRITE_REQ: u8 = 2;
+    pub const EMPTY: u8 = 1;
 }
 
 /// Open `path` read-only and enumerate its zones using Linux BLKREPORTZONE.

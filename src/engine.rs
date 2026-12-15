@@ -37,23 +37,35 @@ pub use crate::meta::{
 };
 pub use crate::zbd::{DeviceGateHit, DeviceGateStage};
 
+#[cfg(any(target_os = "linux", test))]
+mod read;
 mod schedule;
+mod scrub;
+pub use scrub::ScrubReport;
 mod shutdown;
 mod space;
 use crate::zbd::ALIGN;
 pub use shutdown::UnmountStage;
 use shutdown::{DrainMode, FlushWorker};
-#[cfg(target_os = "linux")]
-pub(crate) use space::WriteProgress;
 use space::ZoneSpace;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use space::{AppendGroup, WriteProgress};
 
 pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_GROUP_WRITES: usize = 16;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_GROUP_BYTES: usize = 4 * 1024 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Optional observer/gate hooks on the background flush pipeline for deterministic
 /// concurrency and crash-point acceptance testing.
 pub trait EngineHooks: Send + Sync + 'static {
+    /// Test-only observation under the admission lock. None means funded,
+    /// otherwise report remaining cache bytes before this attempt.
+    #[cfg(test)]
+    fn on_append_check(&self, _writes: &[(u64, u64, &[u8])], _short: Option<u64>) {}
     /// Ordered observations for the controlled-unmount drain, outside the admission lock.
     fn on_unmount_stage(&self, _stage: UnmountStage) {}
     /// First observation of a quota miss, outside the admission lock.
@@ -412,6 +424,10 @@ impl fmt::Debug for OfflineInspector {
 }
 
 impl OfflineInspector {
+    pub fn checksummed(&self) -> bool {
+        self.store.checksummed()
+    }
+
     pub fn open_pair(device_dir: &Path, metadata_dir: &Path) -> Result<Self> {
         let (device, verified) = lock_and_verify_existing_pair(device_dir, metadata_dir, false)?;
         drop(verified.pinned_db_file);
@@ -539,6 +555,8 @@ pub struct Engine {
     mounted: std::sync::atomic::AtomicBool,
     // Drop order matters even for unverified shutdown: join before dropping backend files,
     // then release instance locks. Only close() reports all these results.
+    #[cfg(any(target_os = "linux", test))]
+    refills: Option<read::Refills>,
     worker: FlushWorker,
     storage: Arc<Storage>,
     control: Arc<WorkerControl>,
@@ -695,12 +713,13 @@ impl Engine {
         options: EngineOptions,
     ) -> Result<Self> {
         let (uid, gid) = current_uid_gid();
-        let store = Store::create_v1(
+        let store = Store::create(
             &meta_c.join(DATABASE_FILE),
             device.identity(),
             uid,
             gid,
             Timestamp::now(),
+            true,
         )?;
         sync_dir(meta_c)?;
 
@@ -739,6 +758,30 @@ impl Engine {
             "离线实例身份与会话记录不符"
         );
         Self::open_verified(device, handles, EngineOptions::default())
+    }
+
+    /// Trust this offline pair's present contents exactly once. Never start a
+    /// worker, rewrite the identity zone, change file mappings or reset zones.
+    pub fn enable_checksums(device_dir: &Path, metadata_dir: &Path, trust: Uuid) -> Result<u64> {
+        let (device, mut verified) = lock_and_verify_existing_pair(device_dir, metadata_dir, true)?;
+        ensure!(
+            device.identity().instance_uuid == trust,
+            "确认的 UUID 与实例不匹配"
+        );
+        ensure!(
+            !verified.ro_store.checksummed(),
+            "已启用文件校验，拒绝重建基线"
+        );
+        ensure!(verified.ro_store.gc_state()?.is_none(), "请先完成 GC 恢复");
+        drop(verified.ro_store);
+        verified.pinned_db_file.seek(SeekFrom::Start(0))?;
+        let mut store = Store::open_preflighted_file(verified.pinned_db_file, &verified.db_label)?;
+        store.binding().verify_matches_device(device.identity())?;
+        let result = store.baseline(&|z, p, b| device.read(z, p, b));
+        let closed = store.close();
+        let n = result?;
+        closed?;
+        Ok(n)
     }
 
     fn open_verified(
@@ -845,6 +888,17 @@ impl Engine {
         OfflineInspector::open_pair(device_dir, metadata_dir)?.inspection()
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_for_test(store: Store, device: Box<dyn ZoneDevice>) -> Result<Self> {
+        Self::start(
+            store,
+            device,
+            tempfile::tempfile()?,
+            tempfile::tempfile()?,
+            EngineOptions::default(),
+        )
+    }
+
     fn start(
         store: Store,
         mut device: Box<dyn ZoneDevice>,
@@ -858,6 +912,8 @@ impl Engine {
         let space = ZoneSpace::recover(&store, &mut *device)?;
         let control = Arc::new(WorkerControl::new(&options, space));
         let identity = device.identity().clone();
+        #[cfg(any(target_os = "linux", test))]
+        let cache = device.read_cache();
         let storage = Arc::new(Storage {
             store,
             readers: RwLock::new(()),
@@ -867,6 +923,10 @@ impl Engine {
             flush_append_count: AtomicU64::new(0),
             hooks: Arc::clone(&options.hooks),
         });
+        #[cfg(any(target_os = "linux", test))]
+        let refills = cache
+            .map(|cache| read::Refills::start(Arc::clone(&storage), cache))
+            .transpose()?;
         let worker_storage = Arc::clone(&storage);
         let worker_control = Arc::clone(&control);
         let worker = thread::Builder::new()
@@ -875,6 +935,8 @@ impl Engine {
         Ok(Self {
             #[cfg(target_os = "linux")]
             mounted: false.into(),
+            #[cfg(any(target_os = "linux", test))]
+            refills,
             worker: FlushWorker::new(worker, control.clone()),
             storage,
             control,
@@ -954,24 +1016,24 @@ impl Engine {
         &self.storage.identity
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn write_epoch(&self) -> Result<u64> {
         Ok(self.control.lock()?.epoch)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn wake_write_queue(&self) {
         if let Ok(mut state) = self.control.lock() {
             self.control.changed(&mut state);
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn observed_space_wait(&self) {
         self.storage.hooks.on_space_wait();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn wait_for_write_change(&self, epoch: u64) -> Result<()> {
         let mut state = self.control.lock()?;
         if state.epoch == epoch {
@@ -1200,6 +1262,17 @@ impl Engine {
             .store
             .read_mapped(inode, offset, len, |zone, physical, out, ahead| {
                 self.storage.hooks.on_read_extent(zone, physical);
+                #[cfg(any(target_os = "linux", test))]
+                if let Some(refills) = &self.refills {
+                    return refills.read(
+                        &self.storage,
+                        (out.len() == len).then_some((inode, offset)),
+                        zone,
+                        physical,
+                        out,
+                        ahead,
+                    );
+                }
                 self.storage
                     .device()?
                     .read_mapped(zone, physical, out, ahead)

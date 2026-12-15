@@ -1,7 +1,8 @@
 mod gate;
 mod writes;
+use super::writes::WriteRequest;
 use gate::{Ingress, UnmountGate};
-use writes::{WriteQueue, WriteRequest};
+use writes::{WriteQueue, WriteReply};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -130,7 +131,11 @@ struct KernelInitSeen {
 }
 
 fn map_errno(error: anyhow::Error) -> Errno {
-    match storage_error(&error) {
+    errno_for(&error)
+}
+
+fn errno_for(error: &anyhow::Error) -> Errno {
+    match storage_error(error) {
         Some(StorageError::NotFound | StorageError::MissingPath) => Errno::ENOENT,
         Some(StorageError::AlreadyExists) => Errno::EEXIST,
         Some(
@@ -839,12 +844,15 @@ impl Filesystem for HmpoolFs {
             return;
         }
         let request = WriteRequest {
-            permit,
             inode,
-            fh,
             offset,
-            flags: write_flags,
-            reply,
+            writeback,
+            reply: WriteReply {
+                permit,
+                fh,
+                flags: write_flags,
+                reply,
+            },
             progress: Default::default(),
         };
         self.writes.submit(request, data, &*self.hooks);

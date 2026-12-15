@@ -102,6 +102,10 @@ impl Engine {
     /// On failure the pair is unconfirmed; retain both media for verified recovery.
     pub fn close(mut self) -> Result<()> {
         let mut result = self.worker.stop();
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(mut refills) = self.refills.take() {
+            collect_error(&mut result, refills.stop());
+        }
         collect_error(&mut result, self.check_errors());
         let storage = Arc::try_unwrap(self.storage)
             .map_err(|_| err_with_kind(StorageError::Busy, "后端仍被引用"))?;

@@ -31,6 +31,19 @@ impl FlushSchedule {
         self.target.is_some()
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn admitted_group(&mut self, bytes: u64, limit: u64, group: u64) {
+        self.admitted(bytes, limit);
+        // Concurrent large producers can consume the remaining headroom in
+        // only a few commits. Start one batch above the usual low water,
+        // provided at least four batches can remain for file selection.
+        let batch = BATCH_BYTES as u64;
+        let low = limit / 4;
+        if group >= batch / 2 && low >= 4 * batch && bytes >= low + batch {
+            self.target.get_or_insert(low);
+        }
+    }
+
     #[cfg(any(test, target_os = "linux"))]
     pub(super) fn note_closed(&mut self, inode: u64) {
         if self.turn.is_none_or(|(active, _)| active != inode) {
